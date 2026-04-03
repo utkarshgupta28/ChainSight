@@ -1,0 +1,15 @@
+fastapi
+uvicorn[standard]
+langgraph
+langchain
+langchain-openai
+scikit-learn
+numpy
+pandas
+httpx
+streamlit
+plotly
+python-dotenv
+pydantic
+requests
+x402[evm]
