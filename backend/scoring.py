@@ -26,8 +26,10 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-# Ethereum mainnet baseline: ~15 txns/day across avg active wallet
+# Ethereum mainnet baseline: ~5 txns/day across avg active wallet
 CHAIN_TX_BASELINE = 5.0   # txns/day that we consider "normal"
+# Cap velocity score at 20 tx/day (4× baseline); 50 was too generous
+TX_VELOCITY_CAP   = CHAIN_TX_BASELINE * 4   # 20 tx/day → score 1.0
 
 # Colour palette for UI
 RISK_COLOURS = {
@@ -64,7 +66,7 @@ def _tx_velocity_score(tx_history: list[Any]) -> float:
         )
         window_days = max((parsed[-1] - parsed[0]).total_seconds() / 86_400, 1.0)
         tx_per_day = len(tx_history) / window_days
-        return min(tx_per_day / (CHAIN_TX_BASELINE * 10), 1.0)   # 50 tx/day = score 1.0
+        return min(tx_per_day / TX_VELOCITY_CAP, 1.0)
     except Exception as exc:
         logger.warning("tx_velocity_score error: %s", exc)
         return 0.0
@@ -139,6 +141,7 @@ def calculate_risk_score(
     counterparties: list[Any],
     token_exposure: dict[str, Any],
     tx_history: list[Any],
+    report_tier: str = "basic",
 ) -> tuple[int, str, list[str]]:
     """
     Compute the final 0-100 risk score plus risk level and list of red flags.
@@ -149,10 +152,19 @@ def calculate_risk_score(
     counterparties  : list    — Counterparty objects or dicts
     token_exposure  : dict    — output of token_agent
     tx_history      : list    — Transaction objects or dicts
+    report_tier     : str     — "basic" | "deep" | "compliance"
 
     Returns
     -------
     (risk_score: int, risk_level: str, red_flags: list[str])
+
+    Tier normalisation
+    ------------------
+    Basic tier only runs history + behavior agents, so cp_risk and tok_conc
+    are always 0.  If we scored against a fixed 100-point scale the maximum
+    reachable score would be 55 (30+15+10) — a CRITICAL wallet would never
+    break MEDIUM.  Instead we normalise by the total weight of the *active*
+    signals for the tier so the full 0-100 range is always usable.
     """
     # --- Component sub-scores (all 0.0-1.0) ---
     cp_risk     = _counterparty_risk_pct(counterparties)
@@ -160,15 +172,24 @@ def calculate_risk_score(
     tx_velocity = _tx_velocity_score(tx_history)
     age_risk    = _wallet_age_score(tx_history)
 
-    # Weighted sum → 0.0-100.0
-    raw = (
-        anomaly_score * 30.0
-        + cp_risk     * 25.0
-        + tok_conc    * 20.0
-        + tx_velocity * 15.0
-        + age_risk    * 10.0
-    )
-    score = int(min(max(round(raw), 0), 100))
+    if report_tier == "basic":
+        # Counterparty and token agents are not run in basic tier.
+        # Normalise so behavioral signals alone span the full 0-100 range.
+        #   active weights: anomaly(30) + velocity(15) + age(10) = 55
+        raw          = anomaly_score * 30.0 + tx_velocity * 15.0 + age_risk * 10.0
+        max_possible = 55.0
+    else:
+        raw          = (
+            anomaly_score * 30.0
+            + cp_risk     * 25.0
+            + tok_conc    * 20.0
+            + tx_velocity * 15.0
+            + age_risk    * 10.0
+        )
+        max_possible = 100.0
+
+    # Normalise to 0-100
+    score = int(min(max(round(raw / max_possible * 100), 0), 100))
 
     # --- Risk level ---
     if score <= 25:

@@ -247,6 +247,7 @@ async def score_node(state: dict) -> dict:
         counterparties = state.get("counterparties", []),
         token_exposure = state.get("token_exposure", {}),
         tx_history     = state.get("tx_history", []),
+        report_tier    = state.get("report_tier", "basic"),
     )
     logger.info("[graph] score_node: score=%d level=%s flags=%d", score, level, len(red_flags))
     return {
