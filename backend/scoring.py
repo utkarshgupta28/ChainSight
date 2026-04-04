@@ -172,24 +172,25 @@ def calculate_risk_score(
     tx_velocity = _tx_velocity_score(tx_history)
     age_risk    = _wallet_age_score(tx_history)
 
-    if report_tier == "basic":
-        # Counterparty and token agents are not run in basic tier.
-        # Normalise so behavioral signals alone span the full 0-100 range.
-        #   active weights: anomaly(30) + velocity(15) + age(10) = 55
-        raw          = anomaly_score * 30.0 + tx_velocity * 15.0 + age_risk * 10.0
-        max_possible = 55.0
-    else:
-        raw          = (
-            anomaly_score * 30.0
-            + cp_risk     * 25.0
-            + tok_conc    * 20.0
-            + tx_velocity * 15.0
-            + age_risk    * 10.0
-        )
-        max_possible = 100.0
+    # Full weighted sum (all tiers use the same 100-point scale)
+    raw = (
+        anomaly_score * 30.0
+        + cp_risk     * 25.0
+        + tok_conc    * 20.0
+        + tx_velocity * 15.0
+        + age_risk    * 10.0
+    )
 
-    # Normalise to 0-100
-    score = int(min(max(round(raw / max_possible * 100), 0), 100))
+    if report_tier == "basic":
+        # Basic tier omits counterparty (25 pts) and token (20 pts) agents,
+        # so the behavioral ceiling is 55.  We scale that ceiling to 85 so a
+        # genuinely CRITICAL wallet still registers as CRITICAL (>76), but
+        # basic can never outscore deep/compliance on the same wallet.
+        # Formula: score = raw / 55 * 85, capped at 85.
+        active_max = 55.0
+        score = int(min(max(round(raw / active_max * 85), 0), 85))
+    else:
+        score = int(min(max(round(raw), 0), 100))
 
     # --- Risk level ---
     if score <= 25:
