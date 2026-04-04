@@ -108,6 +108,9 @@ class ReportResponse(BaseModel):
     report: str
     tx_count: int
     payment_verified: bool
+    # Compliance-tier extras (empty/null for basic and deep)
+    flow_summary: dict[str, Any] = Field(default_factory=dict)
+    cost_basis: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class JobStatus(BaseModel):

@@ -262,6 +262,8 @@ async def _run_report_job(job_id: str, wallet: str, tier: str, payment_verified:
             report           = result.get("report", ""),
             tx_count         = len(result.get("tx_history", [])),
             payment_verified = payment_verified,
+            flow_summary     = result.get("flow_summary", {}),
+            cost_basis       = result.get("cost_basis", []),
         )
 
         job_store[job_id] = JobStatus(

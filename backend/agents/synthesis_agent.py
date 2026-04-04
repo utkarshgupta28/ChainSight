@@ -1,11 +1,16 @@
 """
 Synthesis Agent — LLM combines all signals into a human-readable risk report.
 
-Uses OpenRouter (free tier works for demos) to call a capable LLM with all
-collected data and produce a professional risk assessment report.
+Report content is gated by report_tier:
 
-Falls back to a rule-based template report if the LLM call fails, so the
-demo never crashes due to missing API keys.
+  basic      ($0.10) — risk score + red flags only; no counterparty table,
+                        no token pie, no anomaly score
+  deep       ($0.50) — basic + counterparty table + token exposure +
+                        Isolation Forest anomaly score
+  compliance ($1.00) — deep + inflows/outflows breakdown + cost basis
+                        estimation + note about downloadable JSON report
+
+Falls back to a rule-based template report if the LLM call fails.
 """
 
 from __future__ import annotations
@@ -24,12 +29,12 @@ from scoring import calculate_risk_score, get_risk_colour
 
 logger = logging.getLogger(__name__)
 
-OPENROUTER_BASE  = "https://openrouter.ai/api/v1"
-DEFAULT_MODEL    = "meta-llama/llama-3.1-8b-instruct:free"  # free tier model
+OPENROUTER_BASE = "https://openrouter.ai/api/v1"
+DEFAULT_MODEL   = "meta-llama/llama-3.1-8b-instruct:free"
 
 
 # ---------------------------------------------------------------------------
-# Template fallback report (used when LLM is unavailable)
+# Template fallback report — gated by tier
 # ---------------------------------------------------------------------------
 
 def _build_template_report(
@@ -45,12 +50,16 @@ def _build_template_report(
     top_token_pct: float,
     anomaly_score: float,
     report_tier: str,
+    flow_summary: dict | None = None,
+    cost_basis: list | None = None,
 ) -> str:
-    colour = get_risk_colour(risk_level)
-    flags_text = "\n".join(f"  • {f}" for f in red_flags) if red_flags else "  • No significant red flags identified"
+    flags_text = (
+        "\n".join(f"  • {f}" for f in red_flags)
+        if red_flags else "  • No significant red flags identified"
+    )
 
-    report = f"""
-# ChainSight Risk Assessment Report
+    # ── Header (all tiers) ─────────────────────────────────────────────────
+    sections: list[str] = [f"""# ChainSight Risk Assessment Report
 
 **Wallet:** `{wallet}`
 **Risk Score:** {risk_score}/100 — **{risk_level}**
@@ -63,51 +72,129 @@ def _build_template_report(
 This wallet received a **{risk_level}** risk rating of **{risk_score}/100**.
 {'The following concerns were identified:' if red_flags else 'No significant risk factors were identified.'}
 
-{flags_text}
+{flags_text}"""]
 
----
+    # ── Transaction Behaviour (all tiers) ──────────────────────────────────
+    tx_section = f"""---
 
 ## Transaction Behaviour
 
-- **Transactions analysed (90 days):** {tx_count}
+- **Transactions analysed (90 days):** {tx_count}"""
+
+    if report_tier in ("deep", "compliance"):
+        tx_section += f"""
 - **Unique counterparties:** {counterparties_count}
 - **Flagged counterparties:** {flagged_count}
-- **Behavioural anomaly score:** {anomaly_score:.2f}/1.00
+- **Behavioural anomaly score (Isolation Forest):** {anomaly_score:.2f} / 1.00
 
-The Isolation Forest model {'detected unusual patterns' if anomaly_score > 0.4 else 'found no significant anomalies'} in this wallet's transaction behaviour relative to the baseline population.
+The Isolation Forest model {'detected unusual patterns' if anomaly_score > 0.4 else 'found no significant anomalies'} relative to the baseline population."""
+    else:
+        tx_section += "\n\n*Counterparty detail and anomaly scoring available in Deep and Compliance tiers.*"
 
----
+    sections.append(tx_section)
+
+    # ── Counterparty Risk (deep + compliance only) ─────────────────────────
+    if report_tier in ("deep", "compliance"):
+        cp_body = (
+            f"⚠️  This wallet has interacted with **{flagged_count}** flagged address(es), "
+            "including known OFAC-sanctioned contracts. This is a significant compliance risk."
+            if flagged_count > 0
+            else "✓  No interactions with known sanctioned or flagged addresses detected."
+        )
+        sections.append(f"""---
+
+## Counterparty Risk
+
+- **Unique counterparties:** {counterparties_count}
+- **Flagged counterparties:** {flagged_count}
+
+{cp_body}""")
+
+    # ── Token Exposure (deep + compliance only) ────────────────────────────
+    if report_tier in ("deep", "compliance"):
+        conc_label = "HIGH — consider diversification" if top_token_pct > 70 else "ACCEPTABLE"
+        sections.append(f"""---
 
 ## Token Exposure
 
 - **Portfolio value (est.):** ${total_portfolio_usd:,.2f}
 - **Dominant token:** {top_token_symbol} ({top_token_pct:.1f}% of portfolio)
-- **Concentration risk:** {'HIGH — consider diversification' if top_token_pct > 70 else 'ACCEPTABLE'}
+- **Concentration risk:** {conc_label}
 
----
+*Full token pie chart available in the dashboard.*""")
 
-## Counterparty Risk
+    # ── Inflows vs Outflows (compliance only) ─────────────────────────────
+    if report_tier == "compliance" and flow_summary:
+        by_tok = flow_summary.get("by_token", [])
+        rows = "\n".join(
+            f"  | {r['token']:<8} | ${r['inflow_usd']:>12,.2f} | ${r['outflow_usd']:>12,.2f} | ${r['net_usd']:>+12,.2f} |"
+            for r in by_tok[:8]
+        )
+        sections.append(f"""---
 
-{"⚠️  This wallet has interacted with " + str(flagged_count) + " flagged address(es), including known OFAC-sanctioned contracts. This is a significant red flag for compliance purposes." if flagged_count > 0 else "✓  No interactions with known sanctioned or flagged addresses detected."}
+## Inflows vs Outflows (90-day)
 
----
+| Token    |    Inflow (USD) |   Outflow (USD) |      Net (USD) |
+|----------|-----------------|-----------------|----------------|
+{rows}
+
+- **Total inflow:** ${flow_summary.get('total_inflow', 0):,.2f}
+- **Total outflow:** ${flow_summary.get('total_outflow', 0):,.2f}
+- **Net flow:** ${flow_summary.get('net_flow', 0):+,.2f}""")
+
+    # ── Cost Basis (compliance only) ───────────────────────────────────────
+    if report_tier == "compliance" and cost_basis:
+        rows = "\n".join(
+            f"  | {r['token']:<8} | ${r['total_inflow_usd']:>12,.2f} | ${r['current_value_usd']:>12,.2f} | ${r['unrealized_pnl_usd']:>+12,.2f} | {r['pnl_pct']:>+7.1f}% |"
+            for r in cost_basis[:8]
+        )
+        sections.append(f"""---
+
+## Cost Basis Estimation
+
+| Token    |    Cost Basis   |  Current Value  |  Unrealised P&L |   P&L % |
+|----------|-----------------|-----------------|-----------------|---------|
+{rows}
+
+*Estimated from on-chain inflow history. Does not account for off-chain transfers.*""")
+
+    # ── Recommendations (all tiers) ───────────────────────────────────────
+    recs: list[str] = []
+    if flagged_count > 0 and report_tier in ("deep", "compliance"):
+        recs.append("**Immediately review** interactions with flagged addresses before engaging.")
+    elif report_tier == "basic":
+        recs.append("Upgrade to **Deep** tier for full counterparty screening.")
+
+    if report_tier in ("deep", "compliance") and anomaly_score > 0.5:
+        recs.append("**Request explanation** for anomalous transaction patterns before proceeding.")
+    else:
+        recs.append("Monitor for future anomalous activity.")
+
+    if report_tier in ("deep", "compliance") and top_token_pct > 70:
+        recs.append(f"**Note token concentration risk** — {top_token_pct:.0f}% in {top_token_symbol}.")
+    else:
+        recs.append("Continue standard due diligence procedures.")
+
+    if report_tier == "compliance":
+        recs.append("Download the full JSON report below for audit trail documentation.")
+
+    rec_text = "\n".join(f"{i+1}. {r}" for i, r in enumerate(recs))
+    sections.append(f"""---
 
 ## Recommendations
 
-{"1. **Immediately review** interactions with flagged addresses before engaging with this wallet." if flagged_count > 0 else "1. Continue standard due diligence procedures."}
-{"2. **Request explanation** for anomalous transaction patterns before proceeding." if anomaly_score > 0.5 else "2. Monitor for future anomalous activity."}
-{"3. **Note token concentration risk** when assessing liquidation or collateral scenarios." if top_token_pct > 70 else "3. Token diversification appears adequate."}
+{rec_text}
 
 ---
 
 *Report generated by ChainSight — Autonomous Wallet Risk Intelligence*
-*Powered by Allium · Settled by x402 · Keys by OWS*
-""".strip()
-    return report
+*Powered by Allium · Settled by x402 · Keys by OWS*""")
+
+    return "\n\n".join(sections).strip()
 
 
 # ---------------------------------------------------------------------------
-# LLM-powered report
+# LLM-powered report — prompt gated by tier
 # ---------------------------------------------------------------------------
 
 async def _call_openrouter(prompt: str, api_key: str) -> str:
@@ -129,12 +216,13 @@ async def _call_openrouter(prompt: str, api_key: str) -> str:
                         "content": (
                             "You are ChainSight, an expert blockchain forensics and risk analyst. "
                             "You produce clear, concise, professional risk assessment reports for "
-                            "on-chain wallets. Use markdown formatting. Be specific about risks."
+                            "on-chain wallets. Use markdown formatting. Be specific about risks. "
+                            "Only include sections that are relevant to the report tier provided."
                         ),
                     },
                     {"role": "user", "content": prompt},
                 ],
-                "max_tokens": 1024,
+                "max_tokens": 1200,
                 "temperature": 0.3,
             },
         )
@@ -143,79 +231,123 @@ async def _call_openrouter(prompt: str, api_key: str) -> str:
 
 
 def _build_llm_prompt(state: dict) -> str:
-    """Build the full prompt to send to the LLM."""
-    wallet      = state["wallet_address"]
-    risk_score  = state.get("risk_score", 0)
-    risk_level  = state.get("risk_level", "UNKNOWN")
-    red_flags   = state.get("red_flags", [])
-    anomaly     = state.get("anomaly_score", 0.0)
-    tx_history  = state.get("tx_history", [])
-    cps         = state.get("counterparties", [])
-    token_exp   = state.get("token_exposure", {})
-    tier        = state.get("report_tier", "basic")
+    """Build the LLM prompt — content gated by report_tier."""
+    wallet     = state["wallet_address"]
+    risk_score = state.get("risk_score", 0)
+    risk_level = state.get("risk_level", "UNKNOWN")
+    red_flags  = state.get("red_flags", [])
+    anomaly    = state.get("anomaly_score", 0.0)
+    tx_history = state.get("tx_history", [])
+    cps        = state.get("counterparties", [])
+    token_exp  = state.get("token_exposure", {})
+    tier       = state.get("report_tier", "basic")
+    flow_sum   = state.get("flow_summary", {})
+    cost_bas   = state.get("cost_basis", [])
 
-    tx_count = len(tx_history)
-    flagged  = sum(
+    tx_count  = len(tx_history)
+    flagged   = sum(
         1 for cp in cps
         if (cp.is_flagged if hasattr(cp, "is_flagged") else cp.get("is_flagged", False))
     )
-
-    top_5_cps = []
-    for cp in cps[:5]:
-        addr  = cp.address        if hasattr(cp, "address")        else cp.get("counterparty", "?")
-        vol   = cp.total_volume_usd if hasattr(cp, "total_volume_usd") else cp.get("total_volume_usd", 0)
-        cnt   = cp.tx_count       if hasattr(cp, "tx_count")       else cp.get("tx_count", 0)
-        flag  = cp.is_flagged     if hasattr(cp, "is_flagged")     else cp.get("is_flagged", False)
-        top_5_cps.append(f"  - {addr[:14]}… | ${vol:,.0f} vol | {cnt} txns{' ⚠️ FLAGGED' if flag else ''}")
-
-    top_5_text = "\n".join(top_5_cps) if top_5_cps else "  (none)"
     flags_text = "\n".join(f"  - {f}" for f in red_flags) if red_flags else "  (none)"
 
-    positions   = token_exp.get("positions", [])
-    tok_summary = ", ".join(
-        f"{p['symbol']} {p.get('pct_of_portfolio', 0):.1f}%"
-        for p in positions[:5]
-    ) if positions else "unknown"
+    # Core block — always included
+    prompt = f"""Write a professional blockchain risk assessment report for the wallet below.
+Use markdown. Be specific and factual. Only include sections listed under REQUIRED SECTIONS.
 
-    return f"""
-Please write a professional blockchain risk assessment report for the following wallet analysis.
-Format it with clear sections using markdown. Be specific, factual, and actionable.
-
-=== WALLET ANALYSIS DATA ===
-
-Wallet Address: {wallet}
+=== WALLET DATA ===
+Wallet: {wallet}
 Report Tier: {tier.upper()}
 Risk Score: {risk_score}/100 ({risk_level})
-
-Transaction Overview (last 90 days):
-  - Total transactions: {tx_count}
-  - Unique counterparties: {len(cps)}
-  - Flagged counterparties: {flagged}
-  - Behavioural anomaly score: {anomaly:.3f}/1.000
-
-Top 5 Counterparties by Volume:
-{top_5_text}
-
-Token Portfolio:
-  - Top holdings: {tok_summary}
-  - Total portfolio value: ${token_exp.get('total_portfolio_usd', 0):,.2f}
-  - Concentration risk: {token_exp.get('concentration_risk', 'UNKNOWN')}
-
-Red Flags Detected:
+Transactions (90 days): {tx_count}
+Red Flags:
 {flags_text}
+"""
 
-=== INSTRUCTIONS ===
+    # Deep + Compliance: add counterparty + token + anomaly data
+    if tier in ("deep", "compliance"):
+        top_5_cps = []
+        for cp in cps[:5]:
+            addr = cp.address        if hasattr(cp, "address")        else cp.get("counterparty", "?")
+            vol  = cp.total_volume_usd if hasattr(cp, "total_volume_usd") else cp.get("total_volume_usd", 0)
+            cnt  = cp.tx_count       if hasattr(cp, "tx_count")       else cp.get("tx_count", 0)
+            flag = cp.is_flagged     if hasattr(cp, "is_flagged")     else cp.get("is_flagged", False)
+            top_5_cps.append(f"  - {addr[:14]}… ${vol:,.0f} vol | {cnt} txns{' ⚠️FLAGGED' if flag else ''}")
 
-Write a 400-600 word risk report with these sections:
-1. Executive Summary (2-3 sentences, lead with risk level and key finding)
-2. Transaction Behaviour Analysis
-3. Counterparty Risk Assessment
-4. Token Exposure & Concentration Risk
-5. Compliance Considerations
-6. Recommendations (3-5 actionable bullet points)
+        positions  = token_exp.get("positions", [])
+        tok_summary = ", ".join(
+            f"{p['symbol']} {p.get('pct_of_portfolio', 0):.1f}%"
+            for p in positions[:5]
+        ) if positions else "unknown"
 
-End with: "Report generated by ChainSight | x402-settled | Allium data"
-""".strip()
+        prompt += f"""
+Counterparties: {len(cps)} unique, {flagged} flagged
+Top counterparties:
+{"".join(top_5_cps) or "  (none)"}
+
+Behavioural anomaly score (Isolation Forest): {anomaly:.3f}/1.000
+
+Token portfolio: {tok_summary}
+Portfolio value: ${token_exp.get('total_portfolio_usd', 0):,.2f}
+Concentration risk: {token_exp.get('concentration_risk', 'UNKNOWN')}
+"""
+
+    # Compliance: add flow + cost basis data
+    if tier == "compliance" and flow_sum:
+        flow_rows = "\n".join(
+            f"  {r['token']}: in=${r['inflow_usd']:,.0f} out=${r['outflow_usd']:,.0f} net=${r['net_usd']:+,.0f}"
+            for r in flow_sum.get("by_token", [])[:6]
+        )
+        prompt += f"""
+Inflows vs Outflows:
+  Total inflow:  ${flow_sum.get('total_inflow', 0):,.2f}
+  Total outflow: ${flow_sum.get('total_outflow', 0):,.2f}
+  Net flow:      ${flow_sum.get('net_flow', 0):+,.2f}
+{flow_rows}
+"""
+
+    if tier == "compliance" and cost_bas:
+        cb_rows = "\n".join(
+            f"  {r['token']}: cost=${r['total_inflow_usd']:,.0f} current=${r['current_value_usd']:,.0f} PnL={r['pnl_pct']:+.1f}%"
+            for r in cost_bas[:6]
+        )
+        prompt += f"""
+Cost Basis Estimates:
+{cb_rows}
+"""
+
+    # Required sections by tier
+    if tier == "basic":
+        sections = (
+            "1. Executive Summary (2-3 sentences, lead with risk level)\n"
+            "2. Transaction Behaviour Analysis\n"
+            "3. Recommendations (3 actionable bullet points)\n"
+            "Do NOT include counterparty, token, or anomaly sections."
+        )
+    elif tier == "deep":
+        sections = (
+            "1. Executive Summary\n"
+            "2. Transaction Behaviour (include anomaly score)\n"
+            "3. Counterparty Risk Assessment\n"
+            "4. Token Exposure & Concentration Risk\n"
+            "5. Compliance Considerations\n"
+            "6. Recommendations (3-5 bullet points)"
+        )
+    else:  # compliance
+        sections = (
+            "1. Executive Summary\n"
+            "2. Transaction Behaviour (include anomaly score)\n"
+            "3. Counterparty Risk Assessment\n"
+            "4. Token Exposure & Concentration Risk\n"
+            "5. Inflows vs Outflows Analysis\n"
+            "6. Cost Basis & P&L Summary\n"
+            "7. Compliance Considerations\n"
+            "8. Recommendations (5 bullet points)\n"
+            "9. Note that a full JSON report is available for download."
+        )
+
+    prompt += f"\n=== REQUIRED SECTIONS ===\n{sections}\n\nEnd with: \"Report generated by ChainSight | x402-settled | Allium data\""
+    return prompt.strip()
 
 
 # ---------------------------------------------------------------------------
@@ -224,15 +356,16 @@ End with: "Report generated by ChainSight | x402-settled | Allium data"
 
 async def synthesis_agent(state: dict) -> dict:
     """
-    LangGraph node: generate final human-readable risk report.
+    LangGraph node: generate the final risk report, gated by report_tier.
 
-    Reads  : all upstream agent outputs + risk_score / risk_level / red_flags
+    Reads  : all upstream outputs + risk_score / risk_level / red_flags /
+             flow_summary / cost_basis
     Writes : state["report"]
     """
     wallet = state["wallet_address"]
-    logger.info("[synthesis_agent] generating report for %s", wallet)
+    tier   = state.get("report_tier", "basic")
+    logger.info("[synthesis_agent] generating %s report for %s", tier, wallet)
 
-    # Retrieve computed risk metrics (already in state from graph.py)
     risk_score  = state.get("risk_score", 0)
     risk_level  = state.get("risk_level", "LOW")
     red_flags   = state.get("red_flags", [])
@@ -240,10 +373,11 @@ async def synthesis_agent(state: dict) -> dict:
     cps         = state.get("counterparties", [])
     token_exp   = state.get("token_exposure", {})
     anomaly     = state.get("anomaly_score", 0.0)
-    tier        = state.get("report_tier", "basic")
+    flow_sum    = state.get("flow_summary", {})
+    cost_bas    = state.get("cost_basis", [])
 
-    tx_count       = len(tx_history)
-    flagged_count  = sum(
+    tx_count      = len(tx_history)
+    flagged_count = sum(
         1 for cp in cps
         if (cp.is_flagged if hasattr(cp, "is_flagged") else cp.get("is_flagged", False))
     )
@@ -265,18 +399,20 @@ async def synthesis_agent(state: dict) -> dict:
 
     if not report:
         report = _build_template_report(
-            wallet           = wallet,
-            risk_score       = risk_score,
-            risk_level       = risk_level,
-            red_flags        = red_flags,
-            tx_count         = tx_count,
+            wallet               = wallet,
+            risk_score           = risk_score,
+            risk_level           = risk_level,
+            red_flags            = red_flags,
+            tx_count             = tx_count,
             counterparties_count = len(cps),
-            flagged_count    = flagged_count,
-            total_portfolio_usd = total_portfolio,
-            top_token_symbol = top_token_sym,
-            top_token_pct    = top_token_pct,
-            anomaly_score    = anomaly,
-            report_tier      = tier,
+            flagged_count        = flagged_count,
+            total_portfolio_usd  = total_portfolio,
+            top_token_symbol     = top_token_sym,
+            top_token_pct        = top_token_pct,
+            anomaly_score        = anomaly,
+            report_tier          = tier,
+            flow_summary         = flow_sum,
+            cost_basis           = cost_bas,
         )
         logger.info("[synthesis_agent] template report generated (%d chars)", len(report))
 
