@@ -43,9 +43,12 @@ st.markdown("""
 
   /* ── base ── */
   .stApp {
+    background-color: #080b0f;
+    color: #c9d1d9;
     font-family: 'Inter', sans-serif;
   }
   section[data-testid="stSidebar"] {
+    background-color: #0d1117;
     border-right: 1px solid #161b22;
   }
 
@@ -331,6 +334,22 @@ st.markdown("""
     color: #79c0ff !important;
   }
 </style>
+""", unsafe_allow_html=True)
+
+# Hide "Record screen" from Streamlit's hamburger menu
+st.markdown("""
+<script>
+(function hideRecordScreen() {
+  const observer = new MutationObserver(() => {
+    document.querySelectorAll('[data-testid="main-menu-list"] li').forEach(li => {
+      if (li.textContent.trim().startsWith('Record screen')) {
+        li.style.display = 'none';
+      }
+    });
+  });
+  observer.observe(document.body, { childList: true, subtree: true });
+})();
+</script>
 """, unsafe_allow_html=True)
 
 
