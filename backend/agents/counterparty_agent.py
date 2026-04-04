@@ -36,34 +36,41 @@ async def counterparty_agent(state: dict) -> dict:
     Reads  : state["wallet_address"]
     Writes : state["counterparties"]  (list[Counterparty])
     """
-    wallet = state["wallet_address"]
-    logger.info("[counterparty_agent] mapping counterparties for %s", wallet)
+    # --- Input validation ---
+    wallet = state.get("wallet_address")
+    if not wallet or not isinstance(wallet, str) or not wallet.strip():
+        logger.warning("[counterparty_agent] missing or invalid wallet_address; returning safe default")
+        return {"counterparties": []}
 
-    raw_rows = await allium.get_counterparty_graph(wallet)
+    logger.info("[counterparty_agent] wallet=%s", wallet)
 
-    counterparties: list[Counterparty] = []
-    for row in raw_rows:
-        addr = row.get("counterparty", "").lower()
-        is_flagged = addr in FLAGGED_ADDRESSES
+    try:
+        raw_rows = await allium.get_counterparty_graph(wallet)
 
-        cp = Counterparty(
-            address          = addr,
-            tx_count         = int(row.get("tx_count", 0) or 0),
-            total_volume_usd = float(row.get("total_volume_usd", 0) or 0),
-            last_seen        = row.get("last_seen", ""),
-            is_flagged       = is_flagged,
-            flag_reason      = FLAG_REASONS.get(addr) if is_flagged else None,
+        counterparties: list[Counterparty] = []
+        for row in raw_rows:
+            addr = row.get("counterparty", "").lower()
+            is_flagged = addr in FLAGGED_ADDRESSES
+
+            cp = Counterparty(
+                address          = addr,
+                tx_count         = int(row.get("tx_count", 0) or 0),
+                total_volume_usd = float(row.get("total_volume_usd", 0) or 0),
+                last_seen        = row.get("last_seen", ""),
+                is_flagged       = is_flagged,
+                flag_reason      = FLAG_REASONS.get(addr) if is_flagged else None,
+            )
+            counterparties.append(cp)
+
+        # Sort: flagged first, then by volume descending
+        counterparties.sort(
+            key=lambda x: (not x.is_flagged, -x.total_volume_usd)
         )
-        counterparties.append(cp)
 
-    # Sort: flagged first, then by volume descending
-    counterparties.sort(
-        key=lambda x: (not x.is_flagged, -x.total_volume_usd)
-    )
+        flagged_count = sum(1 for cp in counterparties if cp.is_flagged)
+        logger.info("[counterparty_agent] flagged=%d/%d", flagged_count, len(counterparties))
+        return {"counterparties": counterparties}
 
-    flagged_count = sum(1 for cp in counterparties if cp.is_flagged)
-    logger.info(
-        "[counterparty_agent] %d counterparties, %d flagged",
-        len(counterparties), flagged_count,
-    )
-    return {"counterparties": counterparties}
+    except Exception as exc:
+        logger.error("[counterparty_agent] wallet=%s failed: %s", wallet, exc, exc_info=True)
+        return {"counterparties": []}

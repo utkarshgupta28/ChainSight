@@ -152,44 +152,52 @@ async def behavior_agent(state: dict) -> dict:
     """
     from sklearn.ensemble import IsolationForest  # lazy import to keep startup fast
 
-    wallet      = state["wallet_address"]
-    tx_history  = state.get("tx_history", [])
+    # --- Input validation ---
+    wallet = state.get("wallet_address")
+    if not wallet or not isinstance(wallet, str) or not wallet.strip():
+        logger.warning("[behavior_agent] missing or invalid wallet_address; returning safe default")
+        return {"anomaly_score": 0.0}
 
-    logger.info("[behavior_agent] analysing %d transactions for %s", len(tx_history), wallet)
+    tx_history = state.get("tx_history", [])
+    logger.info("[behavior_agent] wallet=%s", wallet)
 
-    # Train on the synthetic population ONLY — never include the target.
-    # Including the target biases the forest to partially accommodate it,
-    # deflating anomaly scores for extreme wallets.
-    population = _generate_synthetic_population(n=300)
-    target_vec = extract_features(wallet, tx_history).reshape(1, -1)
+    try:
+        # Train on the synthetic population ONLY — never include the target.
+        # Including the target biases the forest to partially accommodate it,
+        # deflating anomaly scores for extreme wallets.
+        population = _generate_synthetic_population(n=300)
+        target_vec = extract_features(wallet, tx_history).reshape(1, -1)
 
-    # Fit Isolation Forest (contamination=0.1 means 10% expected outliers)
-    iso_forest = IsolationForest(
-        n_estimators  = 100,
-        contamination = 0.1,
-        random_state  = 42,
-    )
-    iso_forest.fit(population)
+        # Fit Isolation Forest (contamination=0.1 means 10% expected outliers)
+        iso_forest = IsolationForest(
+            n_estimators  = 100,
+            contamination = 0.1,
+            random_state  = 42,
+        )
+        iso_forest.fit(population)
 
-    # score_samples returns negative scores; more negative = more anomalous.
-    # Normalise using the population's own score distribution so the target
-    # is measured against the "normal" baseline, not against itself.
-    pop_scores = iso_forest.score_samples(population)
-    target_raw = float(iso_forest.score_samples(target_vec)[0])
+        # score_samples returns negative scores; more negative = more anomalous.
+        # Normalise using the population's own score distribution so the target
+        # is measured against the "normal" baseline, not against itself.
+        pop_scores = iso_forest.score_samples(population)
+        target_raw = float(iso_forest.score_samples(target_vec)[0])
 
-    min_score = pop_scores.min()
-    max_score = pop_scores.max()
-    if max_score != min_score:
-        # Clamp target into [min, max] before normalising so extreme outliers
-        # beyond the population range still map cleanly to 0.0 or 1.0.
-        clamped       = max(min_score, min(target_raw, max_score))
-        anomaly_score = float((clamped - min_score) / (max_score - min_score))
-        # Invert: lower raw score (more anomalous) → closer to 1.0
-        anomaly_score = 1.0 - anomaly_score
-    else:
-        anomaly_score = 0.0
+        min_score = pop_scores.min()
+        max_score = pop_scores.max()
+        if max_score != min_score:
+            # Clamp target into [min, max] before normalising so extreme outliers
+            # beyond the population range still map cleanly to 0.0 or 1.0.
+            clamped       = max(min_score, min(target_raw, max_score))
+            anomaly_score = float((clamped - min_score) / (max_score - min_score))
+            # Invert: lower raw score (more anomalous) → closer to 1.0
+            anomaly_score = 1.0 - anomaly_score
+        else:
+            anomaly_score = 0.0
 
-    anomaly_score = round(max(0.0, min(1.0, anomaly_score)), 4)
-    logger.info("[behavior_agent] anomaly_score=%.4f for %s", anomaly_score, wallet)
+        anomaly_score = round(max(0.0, min(1.0, anomaly_score)), 4)
+        logger.info("[behavior_agent] anomaly_score=%.4f", anomaly_score)
+        return {"anomaly_score": anomaly_score}
 
-    return {"anomaly_score": anomaly_score}
+    except Exception as exc:
+        logger.error("[behavior_agent] wallet=%s failed: %s", wallet, exc, exc_info=True)
+        return {"anomaly_score": 0.0}

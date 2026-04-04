@@ -27,23 +27,33 @@ async def history_agent(state: dict) -> dict:
     Reads  : state["wallet_address"]
     Writes : state["tx_history"]  (list[Transaction])
     """
-    wallet = state["wallet_address"]
-    logger.info("[history_agent] fetching 90-day tx history for %s", wallet)
+    # --- Input validation ---
+    wallet = state.get("wallet_address")
+    if not wallet or not isinstance(wallet, str) or not wallet.strip():
+        logger.warning("[history_agent] missing or invalid wallet_address; returning safe default")
+        return {"tx_history": []}
 
-    raw_txs = await allium.get_transaction_history(wallet, days=90)
+    logger.info("[history_agent] wallet=%s", wallet)
 
-    transactions: list[Transaction] = []
-    for row in raw_txs:
-        tx = Transaction(
-            hash            = row.get("hash", ""),
-            block_timestamp = row.get("block_timestamp", ""),
-            from_address    = row.get("from_address", "").lower(),
-            to_address      = row.get("to_address",   "").lower(),
-            value_usd       = float(row.get("value_usd", 0) or 0),
-            token_symbol    = row.get("token_symbol", "ETH"),
-            is_incoming     = row.get("to_address", "").lower() == wallet.lower(),
-        )
-        transactions.append(tx)
+    try:
+        raw_txs = await allium.get_transaction_history(wallet, days=90)
 
-    logger.info("[history_agent] retrieved %d transactions", len(transactions))
-    return {"tx_history": transactions}
+        transactions: list[Transaction] = []
+        for row in raw_txs:
+            tx = Transaction(
+                hash            = row.get("hash", ""),
+                block_timestamp = row.get("block_timestamp", ""),
+                from_address    = row.get("from_address", "").lower(),
+                to_address      = row.get("to_address",   "").lower(),
+                value_usd       = float(row.get("value_usd", 0) or 0),
+                token_symbol    = row.get("token_symbol", "ETH"),
+                is_incoming     = row.get("to_address", "").lower() == wallet.lower(),
+            )
+            transactions.append(tx)
+
+        logger.info("[history_agent] tx_count=%d", len(transactions))
+        return {"tx_history": transactions}
+
+    except Exception as exc:
+        logger.error("[history_agent] wallet=%s failed: %s", wallet, exc, exc_info=True)
+        return {"tx_history": []}

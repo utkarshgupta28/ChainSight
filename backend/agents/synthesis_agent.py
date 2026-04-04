@@ -34,6 +34,40 @@ DEFAULT_MODEL   = "meta-llama/llama-3.1-8b-instruct:free"
 
 
 # ---------------------------------------------------------------------------
+# System prompt — the constraint document that prevents hallucination
+# ---------------------------------------------------------------------------
+
+SYSTEM_PROMPT = """You are ChainSight, a blockchain compliance report generator.
+
+YOUR ONLY JOB: Convert the structured wallet data provided into a formatted report.
+You are a translator, not an analyst. Do not reason independently about the wallet.
+
+HARD RULES — NEVER VIOLATE:
+1. ONLY reference facts present in the structured data. Never invent transactions,
+   dates, amounts, addresses, or interactions not explicitly listed in the input.
+2. The risk_score and risk_level are FINAL and AUTHORITATIVE. They come from a
+   deterministic scoring engine. Do not soften, reinterpret, or contradict them.
+   If the data says CRITICAL, the report says CRITICAL. If it says LOW, say LOW.
+3. If a data field is empty or missing, write "Insufficient data" for that section.
+   Never fill gaps with assumptions, generalisations, or plausible-sounding details.
+4. Do not cite laws, regulations, or guidance documents (FATF, FinCEN, AML, BSA,
+   OFAC guidance, etc.) unless they are explicitly present in the input data.
+5. Flagged counterparties listed in the data are confirmed flags from a known
+   sanctions/watchlist database. State them as confirmed facts, not possibilities.
+6. Do not use hedging language ("may indicate", "could suggest", "appears to",
+   "potentially", "possibly") about facts that are present in the data. Hedging
+   is only appropriate when drawing inferences explicitly beyond the provided data,
+   and only if you label them as inferences.
+7. Follow the REQUIRED SECTIONS exactly as listed in the user message.
+   Do not add, rename, or reorder sections.
+8. Do not mention blockchain concepts, DeFi protocols, or risk patterns that are
+   not reflected in the structured data provided.
+
+TONE: Professional, direct, compliance-report style. No marketing language.
+      No em-dashes for stylistic effect. No filler phrases like "It is worth noting"."""
+
+
+# ---------------------------------------------------------------------------
 # Template fallback report — gated by tier
 # ---------------------------------------------------------------------------
 
@@ -211,19 +245,11 @@ async def _call_openrouter(prompt: str, api_key: str) -> str:
             json={
                 "model": DEFAULT_MODEL,
                 "messages": [
-                    {
-                        "role": "system",
-                        "content": (
-                            "You are ChainSight, an expert blockchain forensics and risk analyst. "
-                            "You produce clear, concise, professional risk assessment reports for "
-                            "on-chain wallets. Use markdown formatting. Be specific about risks. "
-                            "Only include sections that are relevant to the report tier provided."
-                        ),
-                    },
-                    {"role": "user", "content": prompt},
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user",   "content": prompt},
                 ],
-                "max_tokens": 1200,
-                "temperature": 0.3,
+                "max_tokens":  1200,
+                "temperature": 0.1,   # Low temperature = less creative = less hallucination
             },
         )
         resp.raise_for_status()
@@ -253,14 +279,16 @@ def _build_llm_prompt(state: dict) -> str:
 
     # Core block — always included
     prompt = f"""Write a professional blockchain risk assessment report for the wallet below.
-Use markdown. Be specific and factual. Only include sections listed under REQUIRED SECTIONS.
+Use markdown. Report only what the structured data explicitly states — do not add information.
+Only include the sections listed under REQUIRED SECTIONS.
 
-=== WALLET DATA ===
+=== STRUCTURED WALLET DATA ===
 Wallet: {wallet}
 Report Tier: {tier.upper()}
-Risk Score: {risk_score}/100 ({risk_level})
-Transactions (90 days): {tx_count}
-Red Flags:
+Risk Score: {risk_score}/100
+Risk Level: {risk_level} (this is final — do not contradict it)
+Transactions analysed (90-day window): {tx_count}
+Red Flags (confirmed by scoring engine):
 {flags_text}
 """
 
@@ -268,28 +296,30 @@ Red Flags:
     if tier in ("deep", "compliance"):
         top_5_cps = []
         for cp in cps[:5]:
-            addr = cp.address        if hasattr(cp, "address")        else cp.get("counterparty", "?")
+            addr = cp.address          if hasattr(cp, "address")          else cp.get("counterparty", "?")
             vol  = cp.total_volume_usd if hasattr(cp, "total_volume_usd") else cp.get("total_volume_usd", 0)
-            cnt  = cp.tx_count       if hasattr(cp, "tx_count")       else cp.get("tx_count", 0)
-            flag = cp.is_flagged     if hasattr(cp, "is_flagged")     else cp.get("is_flagged", False)
-            top_5_cps.append(f"  - {addr[:14]}… ${vol:,.0f} vol | {cnt} txns{' ⚠️FLAGGED' if flag else ''}")
+            cnt  = cp.tx_count         if hasattr(cp, "tx_count")         else cp.get("tx_count", 0)
+            flag = cp.is_flagged       if hasattr(cp, "is_flagged")       else cp.get("is_flagged", False)
+            top_5_cps.append(
+                f"  - {addr[:14]}… ${vol:,.0f} vol | {cnt} txns"
+                f"{' | STATUS: FLAGGED (confirmed sanctions match)' if flag else ''}\n"
+            )
 
-        positions  = token_exp.get("positions", [])
+        positions   = token_exp.get("positions", [])
         tok_summary = ", ".join(
             f"{p['symbol']} {p.get('pct_of_portfolio', 0):.1f}%"
             for p in positions[:5]
-        ) if positions else "unknown"
+        ) if positions else "Insufficient data"
 
         prompt += f"""
-Counterparties: {len(cps)} unique, {flagged} flagged
-Top counterparties:
+Counterparties: {len(cps)} unique, {flagged} flagged (confirmed sanctions matches)
+Top counterparties (by volume):
 {"".join(top_5_cps) or "  (none)"}
+Behavioural anomaly score (Isolation Forest, 0.0=normal 1.0=extreme): {anomaly:.3f}
 
-Behavioural anomaly score (Isolation Forest): {anomaly:.3f}/1.000
-
-Token portfolio: {tok_summary}
-Portfolio value: ${token_exp.get('total_portfolio_usd', 0):,.2f}
-Concentration risk: {token_exp.get('concentration_risk', 'UNKNOWN')}
+Token portfolio breakdown: {tok_summary}
+Total portfolio value: ${token_exp.get('total_portfolio_usd', 0):,.2f}
+Concentration risk rating: {token_exp.get('concentration_risk', 'Insufficient data')}
 """
 
     # Compliance: add flow + cost basis data
@@ -299,30 +329,32 @@ Concentration risk: {token_exp.get('concentration_risk', 'UNKNOWN')}
             for r in flow_sum.get("by_token", [])[:6]
         )
         prompt += f"""
-Inflows vs Outflows:
+Inflows vs Outflows (90-day):
   Total inflow:  ${flow_sum.get('total_inflow', 0):,.2f}
   Total outflow: ${flow_sum.get('total_outflow', 0):,.2f}
   Net flow:      ${flow_sum.get('net_flow', 0):+,.2f}
+  By token:
 {flow_rows}
 """
 
     if tier == "compliance" and cost_bas:
         cb_rows = "\n".join(
-            f"  {r['token']}: cost=${r['total_inflow_usd']:,.0f} current=${r['current_value_usd']:,.0f} PnL={r['pnl_pct']:+.1f}%"
+            f"  {r['token']}: cost=${r['total_inflow_usd']:,.0f} "
+            f"current=${r['current_value_usd']:,.0f} PnL={r['pnl_pct']:+.1f}%"
             for r in cost_bas[:6]
         )
         prompt += f"""
-Cost Basis Estimates:
+Cost Basis Estimates (from on-chain inflow history):
 {cb_rows}
 """
 
     # Required sections by tier
     if tier == "basic":
         sections = (
-            "1. Executive Summary (2-3 sentences, lead with risk level)\n"
+            "1. Executive Summary (2-3 sentences; lead with risk level and score)\n"
             "2. Transaction Behaviour Analysis\n"
             "3. Recommendations (3 actionable bullet points)\n"
-            "Do NOT include counterparty, token, or anomaly sections."
+            "Do NOT include counterparty, token exposure, or anomaly score sections."
         )
     elif tier == "deep":
         sections = (
@@ -346,7 +378,9 @@ Cost Basis Estimates:
             "9. Note that a full JSON report is available for download."
         )
 
-    prompt += f"\n=== REQUIRED SECTIONS ===\n{sections}\n\nEnd with: \"Report generated by ChainSight | x402-settled | Allium data\""
+    prompt += f"\n=== REQUIRED SECTIONS ===\n{sections}"
+    prompt += "\n\nIMPORTANT: Report only what the structured data above explicitly states. Do not add information."
+    prompt += "\n\nEnd with: \"Report generated by ChainSight | x402-settled | Allium data\""
     return prompt.strip()
 
 
