@@ -43,12 +43,9 @@ st.markdown("""
 
   /* ── base ── */
   .stApp {
-    background-color: #080b0f;
-    color: #c9d1d9;
     font-family: 'Inter', sans-serif;
   }
   section[data-testid="stSidebar"] {
-    background-color: #0d1117;
     border-right: 1px solid #161b22;
   }
 
