@@ -157,10 +157,11 @@ async def behavior_agent(state: dict) -> dict:
 
     logger.info("[behavior_agent] analysing %d transactions for %s", len(tx_history), wallet)
 
-    # Build feature matrix: synthetic population + target wallet
-    population   = _generate_synthetic_population(n=300)
-    target_vec   = extract_features(wallet, tx_history).reshape(1, -1)
-    X_train      = np.vstack([population, target_vec])
+    # Train on the synthetic population ONLY — never include the target.
+    # Including the target biases the forest to partially accommodate it,
+    # deflating anomaly scores for extreme wallets.
+    population = _generate_synthetic_population(n=300)
+    target_vec = extract_features(wallet, tx_history).reshape(1, -1)
 
     # Fit Isolation Forest (contamination=0.1 means 10% expected outliers)
     iso_forest = IsolationForest(
@@ -168,18 +169,22 @@ async def behavior_agent(state: dict) -> dict:
         contamination = 0.1,
         random_state  = 42,
     )
-    iso_forest.fit(X_train)
+    iso_forest.fit(population)
 
-    # score_samples returns negative anomaly scores; more negative = more anomalous
-    raw_scores   = iso_forest.score_samples(X_train)
-    target_raw   = float(iso_forest.score_samples(target_vec)[0])
+    # score_samples returns negative scores; more negative = more anomalous.
+    # Normalise using the population's own score distribution so the target
+    # is measured against the "normal" baseline, not against itself.
+    pop_scores = iso_forest.score_samples(population)
+    target_raw = float(iso_forest.score_samples(target_vec)[0])
 
-    # Normalise to [0, 1]: most anomalous gets 1.0
-    min_score = raw_scores.min()
-    max_score = raw_scores.max()
+    min_score = pop_scores.min()
+    max_score = pop_scores.max()
     if max_score != min_score:
-        anomaly_score = float((target_raw - min_score) / (max_score - min_score))
-        # Invert: lower raw score → higher anomaly → score closer to 1.0
+        # Clamp target into [min, max] before normalising so extreme outliers
+        # beyond the population range still map cleanly to 0.0 or 1.0.
+        clamped       = max(min_score, min(target_raw, max_score))
+        anomaly_score = float((clamped - min_score) / (max_score - min_score))
+        # Invert: lower raw score (more anomalous) → closer to 1.0
         anomaly_score = 1.0 - anomaly_score
     else:
         anomaly_score = 0.0

@@ -95,7 +95,11 @@ def _wallet_age_score(tx_history: list[Any]) -> float:
         if age_days <= 30:
             return 0.8
         if age_days <= 90:
-            return 0.5   # our window only goes 90 days, so this is baseline
+            # Oldest tx near the edge of our 90-day window means the wallet
+            # was active well before the window — treat as established wallet.
+            if age_days >= 85:
+                return 0.1
+            return 0.5
         return 0.1       # > 90 days old — low age risk
     except Exception as exc:
         logger.warning("wallet_age_score error: %s", exc)
@@ -213,16 +217,6 @@ def calculate_risk_score(
     elif anomaly_score > 0.4:
         red_flags.append(f"Moderate behavioural anomaly (score: {anomaly_score:.2f})")
 
-    if cp_risk > 0.1:
-        n_flagged = sum(
-            1 for cp in counterparties
-            if (cp.is_flagged if hasattr(cp, "is_flagged") else cp.get("is_flagged", False))
-        )
-        red_flags.append(
-            f"{n_flagged} flagged counterpart{'y' if n_flagged == 1 else 'ies'} "
-            f"(known bad actors / OFAC sanctioned addresses)"
-        )
-
     top_token_pct = token_exposure.get("top_token_pct", 0.0)
     if top_token_pct > 90:
         red_flags.append(
@@ -242,13 +236,21 @@ def calculate_risk_score(
     if age_risk >= 0.8:
         red_flags.append("Very new wallet (< 30 days old) — limited on-chain history")
 
-    # Surface individual flagged counterparties with their flag reasons
-    for cp in counterparties:
-        is_flagged = cp.is_flagged if hasattr(cp, "is_flagged") else cp.get("is_flagged", False)
-        reason     = cp.flag_reason if hasattr(cp, "flag_reason") else cp.get("flag_reason")
-        address    = cp.address if hasattr(cp, "address") else cp.get("counterparty", "unknown")
-        if is_flagged and reason:
-            red_flags.append(f"Counterparty {address[:10]}… — {reason}")
+    # Surface individual flagged counterparties (capped at 5 to avoid report overflow)
+    flagged_cps = [
+        cp for cp in counterparties
+        if (cp.is_flagged if hasattr(cp, "is_flagged") else cp.get("is_flagged", False))
+    ]
+    for cp in flagged_cps[:5]:
+        reason  = cp.flag_reason if hasattr(cp, "flag_reason") else cp.get("flag_reason")
+        address = cp.address if hasattr(cp, "address") else cp.get("counterparty", "unknown")
+        label   = reason or "flagged address"
+        red_flags.append(f"Counterparty {address[:10]}… — {label}")
+    if len(flagged_cps) > 5:
+        red_flags.append(
+            f"…and {len(flagged_cps) - 5} more flagged counterpart"
+            f"{'y' if len(flagged_cps) - 5 == 1 else 'ies'}"
+        )
 
     logger.info(
         "Risk score=%d level=%s (anomaly=%.2f cp=%.2f conc=%.2f vel=%.2f age=%.2f)",

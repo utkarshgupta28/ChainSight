@@ -465,22 +465,22 @@ async def demo_wallets() -> list[dict]:
     """Return pre-loaded test wallets for the demo."""
     return [
         {
-            "label":    "LOW risk — Vitalik's public wallet",
+            "label":    "LOW risk — Vitalik.eth",
             "address":  "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045",
             "expected": "LOW",
-            "note":     "Long history, diverse counterparties, no red flags",
+            "note":     "Long history, diversified portfolio, no flagged counterparties",
         },
         {
-            "label":    "HIGH risk — Tornado Cash user",
-            "address":  "0xA7efAE728D2936e78BDA97dc267687568dD593f3",
+            "label":    "HIGH risk — Flagged Wallet",
+            "address":  "0x8589427373D6D84E98730D7795D8f6f8731FDA16",
             "expected": "HIGH",
-            "note":     "Interactions with Tornado Cash contracts",
+            "note":     "Tornado Cash interactions, 95% TORN concentration",
         },
         {
-            "label":    "CRITICAL risk — Lazarus Group linked",
-            "address":  "0x3f5CE5FBFe3E9af3971dD833D26bA9b5C936f0bE",
+            "label":    "CRITICAL risk — OFAC Sanctioned",
+            "address":  "0x098B716B8Aaf21512996dC57EB0615e2383E2f96",
             "expected": "CRITICAL",
-            "note":     "Binance hot wallet with known mixer interactions",
+            "note":     "6 sanctioned counterparties, extreme velocity, 99% USDT",
         },
     ]
 
